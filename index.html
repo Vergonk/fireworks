@@ -6,6 +6,13 @@
 <meta name="color-scheme" content="dark" />
 <link rel="icon" href="data:," />
 <title>煙火</title>
+<meta name="description" content="點一下天空，放一發煙火。金色菊花與垂柳餘燼，手機電腦都能玩。" />
+<meta property="og:type" content="website" />
+<meta property="og:title" content="煙火" />
+<meta property="og:description" content="點一下天空，放一發煙火。金色菊花與垂柳餘燼，手機電腦都能玩。" />
+<meta property="og:url" content="https://vergonk.github.io/fireworks/" />
+<meta property="og:image" content="https://vergonk.github.io/fireworks/og.png" />
+<meta name="twitter:card" content="summary_large_image" />
 <style>
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body { height: 100%; }
@@ -88,7 +95,7 @@
   var rockets = [], particles = [], satellites = [], sparkles = [], glows = [], fuseMarks = [];
   var auto = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   var soundOn = false, audioCtx = null;
-  var nextAuto = 0, finaleUntil = 0, lastFinale = 0;
+  var nextAuto = 0, finaleUntil = 0, lastFinale = 0, finaleGap = 0;
   var hintHidden = false;
   var GOLDEN = 2.399963; // golden angle, for even satellite spread
 
@@ -422,65 +429,137 @@
   }
 
   /* ---------- sound (synthesised, off by default) ---------- */
+  var master = null, reverbSend = null, noiseBufCache = {};
   function ensureAudio() {
     if (!audioCtx) {
       var AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return false;
       audioCtx = new AC();
+      // master chain: gentle compression so stacked booms stay clean
+      var comp = audioCtx.createDynamicsCompressor();
+      comp.threshold.value = -18; comp.knee.value = 18;
+      comp.ratio.value = 5; comp.attack.value = 0.003; comp.release.value = 0.24;
+      master = audioCtx.createGain(); master.gain.value = 0.9;
+      master.connect(comp); comp.connect(audioCtx.destination);
+      // generated impulse reverb: the night air / harbour echo
+      var irLen = Math.floor(audioCtx.sampleRate * 1.9);
+      var ir = audioCtx.createBuffer(2, irLen, audioCtx.sampleRate);
+      for (var ch = 0; ch < 2; ch++) {
+        var d = ir.getChannelData(ch);
+        for (var i = 0; i < irLen; i++) {
+          var tt = i / audioCtx.sampleRate;
+          d[i] = (Math.random() * 2 - 1) * Math.exp(-tt * 3.4) * (1 - tt / 1.9);
+        }
+      }
+      var conv = audioCtx.createConvolver(); conv.buffer = ir;
+      var wet = audioCtx.createGain(); wet.gain.value = 0.5;
+      conv.connect(wet); wet.connect(master);
+      reverbSend = audioCtx.createGain(); reverbSend.gain.value = 1;
+      reverbSend.connect(conv);
     }
     if (audioCtx.state === "suspended") audioCtx.resume();
     return true;
   }
   function noiseBuffer(dur) {
-    var buf = audioCtx.createBuffer(1, audioCtx.sampleRate * dur, audioCtx.sampleRate);
-    var d = buf.getChannelData(0);
-    for (var i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
-    return buf;
+    var key = dur.toFixed(2);
+    if (!noiseBufCache[key]) {
+      var buf = audioCtx.createBuffer(1, Math.ceil(audioCtx.sampleRate * dur), audioCtx.sampleRate);
+      var d = buf.getChannelData(0);
+      var last = 0;
+      for (var i = 0; i < d.length; i++) {
+        // slightly browned noise: less hissy, more like real air blast
+        var white = Math.random() * 2 - 1;
+        last = (last + 0.12 * white) / 1.12;
+        d[i] = (white * 0.55 + last * 1.5) * 0.8;
+      }
+      noiseBufCache[key] = buf;
+    }
+    return noiseBufCache[key];
+  }
+  function noiseHit(t, dur, filterType, f0, f1, q, peak, decay, sendAmt) {
+    var src = audioCtx.createBufferSource(); src.buffer = noiseBuffer(Math.max(dur, 0.3));
+    src.playbackRate.value = rand(0.92, 1.08);
+    var f = audioCtx.createBiquadFilter(); f.type = filterType; f.Q.value = q;
+    f.frequency.setValueAtTime(f0, t);
+    if (f1) f.frequency.exponentialRampToValueAtTime(Math.max(30, f1), t + decay);
+    var g = audioCtx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(Math.max(0.0002, peak), t + 0.006);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + decay);
+    src.connect(f); f.connect(g); g.connect(master);
+    if (sendAmt) {
+      var sg = audioCtx.createGain(); sg.gain.value = sendAmt;
+      g.connect(sg); sg.connect(reverbSend);
+    }
+    src.start(t, rand(0, 0.2)); src.stop(t + decay + 0.05);
   }
   function playLaunch() {
     if (!soundOn || !audioCtx) return;
     var t = audioCtx.currentTime;
-    var src = audioCtx.createBufferSource(); src.buffer = noiseBuffer(0.8);
-    var f = audioCtx.createBiquadFilter(); f.type = "bandpass"; f.Q.value = 2.4;
-    f.frequency.setValueAtTime(420, t);
-    f.frequency.exponentialRampToValueAtTime(2600, t + 0.65);
-    var g = audioCtx.createGain();
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(0.028, t + 0.14);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.8);
-    src.connect(f); f.connect(g); g.connect(audioCtx.destination);
-    src.start(t);
+    // mortar thump
+    noiseHit(t, 0.22, "lowpass", 320, 90, 0.7, 0.16, 0.2, 0.25);
+    // rising whistle with a breath of noise
+    var osc = audioCtx.createOscillator(); osc.type = "sine";
+    var f0 = rand(700, 900);
+    osc.frequency.setValueAtTime(f0, t + 0.05);
+    osc.frequency.exponentialRampToValueAtTime(f0 * rand(2.6, 3.4), t + 0.95);
+    var og = audioCtx.createGain();
+    og.gain.setValueAtTime(0.0001, t + 0.05);
+    og.gain.exponentialRampToValueAtTime(0.016, t + 0.3);
+    og.gain.exponentialRampToValueAtTime(0.0001, t + 1.0);
+    osc.connect(og); og.connect(master);
+    var sg = audioCtx.createGain(); sg.gain.value = 0.4;
+    og.connect(sg); sg.connect(reverbSend);
+    osc.start(t + 0.05); osc.stop(t + 1.05);
+    noiseHit(t + 0.04, 0.9, "bandpass", 500, 2400, 1.6, 0.02, 0.9, 0.3);
   }
   function playBoom(big) {
     if (!soundOn || !audioCtx) return;
-    var t = audioCtx.currentTime;
-    var src = audioCtx.createBufferSource(); src.buffer = noiseBuffer(1.6);
-    var f = audioCtx.createBiquadFilter(); f.type = "lowpass";
-    f.frequency.setValueAtTime(big ? 850 : 620, t);
-    f.frequency.exponentialRampToValueAtTime(60, t + 1.25);
-    var g = audioCtx.createGain();
-    g.gain.setValueAtTime(big ? 0.5 : 0.34, t);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 1.55);
-    src.connect(f); f.connect(g); g.connect(audioCtx.destination);
-    src.start(t);
+    var t = audioCtx.currentTime + rand(0.02, 0.09); // light travels faster than sound
+    var size = big ? 1 : rand(0.72, 0.92);
+    // 1) sharp crack transient — the part that makes it feel real
+    noiseHit(t, 0.09, "highpass", 1400, 0, 0.7, 0.5 * size, 0.07, 0.15);
+    noiseHit(t, 0.16, "bandpass", 900, 300, 0.8, 0.42 * size, 0.14, 0.2);
+    // 2) main body: air blast sweeping down
+    noiseHit(t, 1.7, "lowpass", big ? 1100 : 850, 55, 0.6, 0.62 * size, 1.5, 0.55);
+    // 3) chest thump: sub sine dropping
     var osc = audioCtx.createOscillator(); osc.type = "sine";
-    osc.frequency.setValueAtTime(big ? 92 : 76, t);
-    osc.frequency.exponentialRampToValueAtTime(36, t + 1.0);
+    osc.frequency.setValueAtTime(big ? 105 : 88, t);
+    osc.frequency.exponentialRampToValueAtTime(34, t + 0.9);
     var og = audioCtx.createGain();
-    og.gain.setValueAtTime(big ? 0.32 : 0.2, t);
-    og.gain.exponentialRampToValueAtTime(0.0001, t + 1.1);
-    osc.connect(og); og.connect(audioCtx.destination);
-    osc.start(t); osc.stop(t + 1.15);
-    // satellite crackle, a beat later
-    for (var i = 0; i < 14; i++) {
-      var ct = t + rand(0.35, 1.7);
-      var cs = audioCtx.createBufferSource(); cs.buffer = noiseBuffer(0.05);
-      var cf = audioCtx.createBiquadFilter(); cf.type = "highpass"; cf.frequency.value = 3200;
-      var cg = audioCtx.createGain();
-      cg.gain.setValueAtTime(rand(0.012, 0.045), ct);
-      cg.gain.exponentialRampToValueAtTime(0.0001, ct + 0.05);
-      cs.connect(cf); cf.connect(cg); cg.connect(audioCtx.destination);
-      cs.start(ct);
+    og.gain.setValueAtTime(0.0001, t);
+    og.gain.exponentialRampToValueAtTime(0.42 * size, t + 0.012);
+    og.gain.exponentialRampToValueAtTime(0.0001, t + 1.05);
+    osc.connect(og); og.connect(master);
+    osc.start(t); osc.stop(t + 1.1);
+    // 4) rolling rumble tail with slow wobble
+    var rum = audioCtx.createBufferSource(); rum.buffer = noiseBuffer(2.6);
+    rum.playbackRate.value = 0.55;
+    var rf = audioCtx.createBiquadFilter(); rf.type = "lowpass"; rf.frequency.value = 130;
+    var rg = audioCtx.createGain();
+    rg.gain.setValueAtTime(0.0001, t + 0.05);
+    rg.gain.exponentialRampToValueAtTime(0.14 * size, t + 0.22);
+    rg.gain.setValueAtTime(0.14 * size, t + 0.6);
+    rg.gain.exponentialRampToValueAtTime(0.0001, t + 2.3);
+    var lfo = audioCtx.createOscillator(); lfo.frequency.value = rand(6, 9);
+    var lfoG = audioCtx.createGain(); lfoG.gain.value = 0.05 * size;
+    lfo.connect(lfoG); lfoG.connect(rg.gain);
+    rum.connect(rf); rf.connect(rg); rg.connect(master);
+    var rsg = audioCtx.createGain(); rsg.gain.value = 0.7;
+    rg.connect(rsg); rsg.connect(reverbSend);
+    rum.start(t + 0.05); rum.stop(t + 2.5);
+    lfo.start(t + 0.05); lfo.stop(t + 2.5);
+    // 5) two faint slap echoes off the water / buildings
+    noiseHit(t + rand(0.16, 0.22), 0.7, "lowpass", 420, 70, 0.6, 0.13 * size, 0.65, 0.8);
+    noiseHit(t + rand(0.34, 0.46), 0.9, "lowpass", 260, 55, 0.6, 0.07 * size, 0.85, 0.9);
+    // 6) crackle rain: many tiny pops, clustered, thinning out
+    var pops = big ? 90 : 60;
+    for (var i = 0; i < pops; i++) {
+      var u = Math.random();
+      var ct = t + 0.25 + u * u * 2.6; // dense early, sparse late
+      var cf = rand(1800, 6500);
+      noiseHit(ct, 0.05, "bandpass", cf, cf * 0.6, rand(2, 5),
+        rand(0.008, 0.05) * size * (1 - u * 0.55), rand(0.02, 0.06), 0.35);
     }
   }
 
@@ -503,9 +582,10 @@
 
     // scheduling: one majestic shell at a time, like the reference
     if (now < finaleUntil) {
-      if (now - lastFinale > rand(420, 700)) {
-        launch(rand(W * 0.2, W * 0.8), rand(H * 0.24, H * 0.42), rand(0.72, 0.98));
+      if (now - lastFinale > finaleGap) {
+        launch(rand(W * 0.16, W * 0.84), rand(H * 0.22, H * 0.44), rand(0.7, 1.05));
         lastFinale = now;
+        finaleGap = rand(240, 480);
       }
     } else if (auto && now > nextAuto) {
       launch(rand(W * 0.34, W * 0.66), rand(H * 0.31, H * 0.39), rand(0.9, 1.06));
@@ -710,9 +790,22 @@
     autoBtn.setAttribute("aria-pressed", auto ? "true" : "false");
     if (auto) nextAuto = performance.now() + 200;
   });
-  document.getElementById("finaleBtn").addEventListener("click", function () {
-    finaleUntil = performance.now() + 4200;
-    lastFinale = 0;
+  var finaleBtn = document.getElementById("finaleBtn");
+  finaleBtn.addEventListener("click", function () {
+    var now = performance.now();
+    finaleUntil = now + 5200;
+    lastFinale = now;
+    finaleGap = rand(240, 480);
+    finaleBtn.setAttribute("aria-pressed", "true");
+    setTimeout(function () { finaleBtn.setAttribute("aria-pressed", "false"); }, 5200);
+    // opening volley: five shells staggered so the sky fills at once
+    var volley = [
+      [0.50, 0.33, 1.05, 0], [0.28, 0.38, 0.85, 140], [0.72, 0.38, 0.85, 260],
+      [0.40, 0.28, 0.95, 420], [0.62, 0.30, 0.95, 560]
+    ];
+    volley.forEach(function (v) {
+      setTimeout(function () { launch(W * v[0], H * v[1], v[2]); }, v[3]);
+    });
     hideHint();
   });
   soundBtn.addEventListener("click", function () {
