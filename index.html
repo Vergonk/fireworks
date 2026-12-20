@@ -1,0 +1,749 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="dark" />
+<link rel="icon" href="data:," />
+<title>煙火</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    overflow: hidden;
+    background: #000;
+    font-family: "PingFang TC", "Microsoft JhengHei", "Noto Sans TC", system-ui, sans-serif;
+    color: #efe3c2;
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: manipulation;
+  }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #bg { z-index: 0; }
+  #fg { z-index: 1; cursor: crosshair; }
+  .vignette {
+    position: fixed; inset: 0; z-index: 2; pointer-events: none;
+    background: radial-gradient(ellipse 125% 95% at 50% 40%, transparent 62%, rgba(0,0,0,.5) 100%);
+  }
+  .hint {
+    position: fixed; z-index: 3; left: 50%;
+    top: max(16px, env(safe-area-inset-top, 0px));
+    transform: translateX(-50%);
+    font-size: 13px; letter-spacing: .32em; text-indent: .32em; white-space: nowrap;
+    color: rgba(245,230,195,.78);
+    text-shadow: 0 1px 10px rgba(0,0,0,.9);
+    transition: opacity 1.4s ease; pointer-events: none;
+  }
+  .hint.gone { opacity: 0; }
+  .controls {
+    position: fixed; z-index: 3; left: 50%; transform: translateX(-50%);
+    bottom: calc(14px + max(env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px)));
+    display: flex; gap: 8px; align-items: center;
+    opacity: .86; transition: opacity .25s ease;
+  }
+  .controls:hover, .controls:focus-within { opacity: 1; }
+  button {
+    min-height: 42px; min-width: 44px;
+    padding: 9px 18px; border-radius: 999px;
+    background: rgba(0,0,0,.42); color: rgba(245,230,195,.92);
+    border: 1px solid rgba(255,217,140,.24);
+    backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+    font: inherit; font-size: 13.5px; letter-spacing: .14em; text-indent: .14em;
+    cursor: pointer; white-space: nowrap; flex: none;
+    transition: background .2s, border-color .2s, transform .1s;
+  }
+  button:hover { background: rgba(46,34,10,.55); border-color: rgba(255,214,140,.65); }
+  button:active { transform: scale(.96); }
+  button[aria-pressed="true"] { background: rgba(94,64,16,.5); border-color: rgba(255,205,120,.8); color: #ffe9bd; }
+  button.finale { border-color: rgba(255,214,140,.55); color: #ffedb8; }
+  button:focus-visible { outline: 2px solid #ffd68c; outline-offset: 2px; }
+  @media (max-width: 480px) {
+    button { padding: 9px 14px; font-size: 13px; }
+    .hint { font-size: 12px; letter-spacing: .24em; }
+  }
+</style>
+</head>
+<body>
+<canvas id="bg" aria-hidden="true"></canvas>
+<canvas id="fg" role="img" aria-label="純黑夜空下，一發巨大的金色菊花煙火在斜張橋與閃爍水面上方綻放，點擊天空可施放煙火"></canvas>
+<div class="vignette" aria-hidden="true"></div>
+<div class="hint" id="hint">點一下天空，放一發煙火</div>
+<div class="controls">
+  <button id="autoBtn" aria-pressed="true">自動施放</button>
+  <button id="finaleBtn" class="finale">齊放</button>
+  <button id="soundBtn" aria-pressed="false">音效</button>
+</div>
+
+<script>
+(function () {
+  "use strict";
+  var bg = document.getElementById("bg");
+  var fg = document.getElementById("fg");
+  var bctx = bg.getContext("2d");
+  var ctx = fg.getContext("2d");
+  var hint = document.getElementById("hint");
+
+  var W = 0, H = 0, horizon = 0, deckY = 0, DPR = 1;
+  var rockets = [], particles = [], satellites = [], sparkles = [], glows = [], fuseMarks = [];
+  var auto = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  var soundOn = false, audioCtx = null;
+  var nextAuto = 0, finaleUntil = 0, lastFinale = 0;
+  var hintHidden = false;
+  var GOLDEN = 2.399963; // golden angle, for even satellite spread
+
+  function rand(a, b) { return a + Math.random() * (b - a); }
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function lerp(a, b, t) { return a + (b - a) * t; }
+
+  /* ---------- sprites (glow + 4-point sparkle) ---------- */
+  function makeGlowSprite() {
+    var c = document.createElement("canvas"); c.width = c.height = 128;
+    var g = c.getContext("2d");
+    var grad = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+    grad.addColorStop(0, "rgba(255,246,220,1)");
+    grad.addColorStop(0.25, "rgba(255,222,150,0.55)");
+    grad.addColorStop(0.6, "rgba(240,180,80,0.16)");
+    grad.addColorStop(1, "rgba(240,180,80,0)");
+    g.fillStyle = grad; g.fillRect(0, 0, 128, 128);
+    return c;
+  }
+  function makeSparkleSprite() {
+    var c = document.createElement("canvas"); c.width = c.height = 64;
+    var g = c.getContext("2d");
+    var grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+    grad.addColorStop(0, "rgba(255,250,232,0.95)");
+    grad.addColorStop(0.3, "rgba(255,226,160,0.22)");
+    grad.addColorStop(1, "rgba(255,226,160,0)");
+    g.fillStyle = grad; g.fillRect(0, 0, 64, 64);
+    g.fillStyle = "rgba(255,252,240,0.98)";
+    // slim 4-point star
+    g.beginPath();
+    g.moveTo(32, 2); g.quadraticCurveTo(33.1, 30.9, 62, 32);
+    g.quadraticCurveTo(33.1, 33.1, 32, 62);
+    g.quadraticCurveTo(30.9, 33.1, 2, 32);
+    g.quadraticCurveTo(30.9, 30.9, 32, 2);
+    g.closePath(); g.fill();
+    return c;
+  }
+  var glowSprite = makeGlowSprite();
+  var sparkleSprite = makeSparkleSprite();
+
+  /* ---------- gold heat palette, bucketed for fast strokes ---------- */
+  var HEAT_STOPS = [
+    [0.00, 92, 52, 14], [0.25, 168, 106, 28], [0.50, 232, 169, 61],
+    [0.72, 255, 217, 122], [0.88, 255, 237, 181], [1.00, 255, 253, 244]
+  ];
+  function heatColor(b) {
+    for (var i = 1; i < HEAT_STOPS.length; i++) {
+      if (b <= HEAT_STOPS[i][0]) {
+        var s0 = HEAT_STOPS[i - 1], s1 = HEAT_STOPS[i];
+        var t = (b - s0[0]) / (s1[0] - s0[0]);
+        var r = Math.round(lerp(s0[1], s1[1], t));
+        var g = Math.round(lerp(s0[2], s1[2], t));
+        var bl = Math.round(lerp(s0[3], s1[3], t));
+        return "rgba(" + r + "," + g + "," + bl + "," + (0.10 + 0.90 * b).toFixed(3) + ")";
+      }
+    }
+    return "rgba(255,253,244,1)";
+  }
+  var BUCKETS = 16, bucketStyles = [], buckets = [], reflStyles = [], reflBuckets = [];
+  for (var bi = 0; bi < BUCKETS; bi++) {
+    bucketStyles.push(heatColor(bi / (BUCKETS - 1)));
+    buckets.push([]);
+    var rb = bi / (BUCKETS - 1);
+    reflStyles.push("rgba(255," + Math.round(190 + 50 * rb) + "," + Math.round(105 + 90 * rb) + "," + (0.03 + 0.16 * rb).toFixed(3) + ")");
+    reflBuckets.push([]);
+  }
+
+  /* ---------- background: black sky, cable-stayed bridge, glitter water ---------- */
+  function drawBackground() {
+    var c = bctx, i, x, y;
+    horizon = H * (W < H ? 0.795 : 0.78);
+    deckY = horizon - H * 0.016;
+
+    // pure black sky, only a breath of warmth at the horizon
+    var sky = c.createLinearGradient(0, 0, 0, horizon);
+    sky.addColorStop(0, "#000000");
+    sky.addColorStop(0.72, "#020308");
+    sky.addColorStop(1, "#07080e");
+    c.fillStyle = sky;
+    c.fillRect(0, 0, W, horizon + 1);
+    var warm = c.createRadialGradient(W * 0.5, horizon, 0, W * 0.5, horizon, W * 0.55);
+    warm.addColorStop(0, "rgba(255,196,110,0.07)");
+    warm.addColorStop(1, "rgba(255,196,110,0)");
+    c.fillStyle = warm;
+    c.fillRect(0, 0, W, horizon);
+
+    // sparse tiny stars, a few with a + glint
+    var starCount = Math.floor(W * H / 11000);
+    for (i = 0; i < starCount; i++) {
+      x = Math.random() * W;
+      y = Math.pow(Math.random(), 1.35) * horizon * 0.94;
+      var a = rand(0.18, 0.85) * (1 - (y / horizon) * 0.6);
+      c.fillStyle = Math.random() < 0.22
+        ? "rgba(255,233,196," + a + ")"
+        : "rgba(216,228,255," + a + ")";
+      var r = Math.random() < 0.07 ? rand(1.1, 1.6) : rand(0.4, 0.95);
+      c.beginPath(); c.arc(x, y, r, 0, 6.2832); c.fill();
+      if (Math.random() < 0.045) {
+        c.strokeStyle = "rgba(240,240,255," + (a * 0.55) + ")";
+        c.lineWidth = 0.7;
+        var s = rand(3, 5.5);
+        c.beginPath();
+        c.moveTo(x - s, y); c.lineTo(x + s, y);
+        c.moveTo(x, y - s); c.lineTo(x, y + s);
+        c.stroke();
+      }
+    }
+
+    // low, quiet skyline — pinprick windows only
+    x = -8;
+    while (x < W + 8) {
+      var bw = rand(16, 52);
+      var bh = rand(H * 0.018, H * 0.085) * (0.45 + 0.55 * Math.sin((x / W) * Math.PI));
+      var by = deckY - bh;
+      c.fillStyle = Math.random() < 0.5 ? "#04060b" : "#060913";
+      c.fillRect(x, by, bw, bh + 2);
+      if (Math.random() < 0.22) c.fillRect(x + bw * 0.32, by - rand(3, 9), bw * 0.36, 9);
+      if (Math.random() < 0.10) {
+        c.fillStyle = "rgba(255,96,86,0.85)";
+        c.beginPath(); c.arc(x + bw / 2, by - rand(4, 12), 1.2, 0, 6.2832); c.fill();
+      }
+      var cols = Math.max(2, Math.floor(bw / 8)), rows = Math.max(2, Math.floor(bh / 9));
+      for (var cx = 0; cx < cols; cx++) for (var cy = 0; cy < rows; cy++) {
+        if (Math.random() < 0.34) {
+          var warmWin = Math.random() < 0.74;
+          c.fillStyle = warmWin
+            ? "rgba(255,205,130," + rand(0.25, 0.85) + ")"
+            : "rgba(190,216,255," + rand(0.2, 0.65) + ")";
+          c.fillRect(x + 3 + cx * (bw - 5) / cols, by + 4 + cy * (bh - 6) / rows, 1.3, 1.7);
+        }
+      }
+      x += bw + rand(1, 7);
+    }
+
+    drawBridge(c);
+
+    // water: near-black base under a dense carpet of gold glitter
+    var waterH = H - horizon;
+    var water = c.createLinearGradient(0, horizon, 0, H);
+    water.addColorStop(0, "#080910");
+    water.addColorStop(0.3, "#04050a");
+    water.addColorStop(1, "#000000");
+    c.fillStyle = water;
+    c.fillRect(0, horizon, W, waterH);
+
+    var glitter = Math.floor(W * waterH / 190);
+    c.lineWidth = 1;
+    for (i = 0; i < glitter; i++) {
+      var gy = horizon + Math.pow(Math.random(), 1.55) * waterH * 0.98;
+      var depth = (gy - horizon) / waterH;
+      var gx = Math.random() * W;
+      var centerBoost = 1 - Math.abs(gx / W - 0.5) * 1.15;
+      var ga = rand(0.05, 0.42) * (1 - depth * 0.72) * (0.35 + 0.65 * Math.max(0, centerBoost));
+      var pickC = Math.random();
+      c.strokeStyle = pickC < 0.66
+        ? "rgba(255,205,125," + ga + ")"
+        : (pickC < 0.86 ? "rgba(255,244,214," + ga + ")" : "rgba(165,190,230," + (ga * 0.8) + ")");
+      var len = rand(2, 5) + depth * rand(2, 9);
+      c.beginPath(); c.moveTo(gx, gy); c.lineTo(gx + len, gy); c.stroke();
+    }
+    // horizon hairline
+    c.fillStyle = "rgba(255,220,165,0.20)";
+    c.fillRect(0, horizon, W, 1);
+  }
+
+  function drawBridge(c) {
+    var towers = [W * (W < H ? 0.15 : 0.175), W * (W < H ? 0.85 : 0.825)];
+    var towerTop = deckY - Math.min(H * 0.295, W * 0.36);
+    var i, tx;
+
+    // fan cables (dashed, blue-grey) — drawn first, towers over them
+    c.lineWidth = 1;
+    c.strokeStyle = "rgba(132,157,198,0.46)";
+    if (c.setLineDash) c.setLineDash([3.5, 4]);
+    for (var t = 0; t < towers.length; t++) {
+      tx = towers[t];
+      for (i = 0; i < 8; i++) {
+        var ay = towerTop + 6 + i * (deckY - towerTop) * 0.105;
+        var spread = W * (0.158 - i * 0.0175);
+        c.beginPath(); c.moveTo(tx, ay); c.lineTo(tx - spread, deckY); c.stroke();
+        c.beginPath(); c.moveTo(tx, ay); c.lineTo(tx + spread, deckY); c.stroke();
+      }
+    }
+    if (c.setLineDash) c.setLineDash([]);
+
+    // deck
+    c.fillStyle = "#070b15";
+    c.fillRect(0, deckY, W, 4);
+    c.fillStyle = "rgba(255,220,165,0.34)";
+    c.fillRect(0, deckY, W, 1);
+
+    // towers + piers + red beacons
+    for (var t2 = 0; t2 < towers.length; t2++) {
+      tx = towers[t2];
+      c.fillStyle = "#080d18";
+      c.beginPath();
+      c.moveTo(tx - 2.2, towerTop); c.lineTo(tx + 2.2, towerTop);
+      c.lineTo(tx + 4.2, deckY + 4); c.lineTo(tx - 4.2, deckY + 4);
+      c.closePath(); c.fill();
+      c.strokeStyle = "rgba(158,182,220,0.30)";
+      c.lineWidth = 1;
+      c.beginPath(); c.moveTo(tx - 2.2, towerTop); c.lineTo(tx - 4.2, deckY + 4); c.stroke();
+      c.fillStyle = "#05080f";
+      c.fillRect(tx - 4.5, deckY + 4, 9, horizon - deckY + H * 0.05);
+      var bg2 = c.createRadialGradient(tx, towerTop - 3, 0, tx, towerTop - 3, 11);
+      bg2.addColorStop(0, "rgba(255,110,95,0.75)");
+      bg2.addColorStop(1, "rgba(255,110,95,0)");
+      c.fillStyle = bg2;
+      c.beginPath(); c.arc(tx, towerTop - 3, 11, 0, 6.2832); c.fill();
+      c.fillStyle = "rgba(255,150,135,0.98)";
+      c.beginPath(); c.arc(tx, towerTop - 3, 1.7, 0, 6.2832); c.fill();
+    }
+
+    // row of tiny + lights along the deck
+    var step = Math.max(26, W / 38);
+    c.strokeStyle = "rgba(255,228,175,0.8)";
+    c.lineWidth = 1;
+    for (x = step / 2; x < W; x += step) {
+      var ly = deckY - 3.5, s = 3.1;
+      c.beginPath();
+      c.moveTo(x - s, ly); c.lineTo(x + s, ly);
+      c.moveTo(x, ly - s); c.lineTo(x, ly + s);
+      c.stroke();
+      c.fillStyle = "rgba(255,248,226,0.95)";
+      c.beginPath(); c.arc(x, ly, 1.05, 0, 6.2832); c.fill();
+    }
+    var x;
+  }
+
+  /* ---------- shells ---------- */
+  function launch(tx, ty, scale, style) {
+    var targetX = tx === undefined ? rand(W * 0.3, W * 0.7) : clamp(tx, W * 0.08, W * 0.92);
+    var targetY = ty === undefined ? rand(H * 0.28, H * 0.4)
+      : clamp(ty, H * 0.13, horizon - H * 0.2);
+    var startX = targetX + rand(-W * 0.015, W * 0.015);
+    var startY = horizon - 2;
+    var dist = startY - targetY;
+    rockets.push({
+      sx: startX, sy: startY, tx: targetX, ty: targetY,
+      x: startX, y: startY, t: 0,
+      dur: clamp(0.95 + (dist / H) * 0.6, 1.05, 1.55),
+      scale: scale || 1,
+      style: style || (Math.random() < 0.72 ? "satellite" : "willow"),
+      emit: 0
+    });
+    playLaunch();
+  }
+
+  function addParticle(x, y, vx, vy, life, bright, dragK, grav, tail) {
+    particles.push({
+      x: x, y: y, vx: vx, vy: vy,
+      life: life, maxLife: life,
+      bright: bright, dragK: dragK, grav: grav, tail: tail,
+      phase: rand(0, 6.2832), twSpeed: rand(5, 11),
+      parity: particles.length & 1
+    });
+  }
+
+  // points on a sphere, projected: fills the disk evenly like the reference dome
+  function sphereBurst(cx, cy, radius, count, lifeMin, lifeMax, bright, dragK, grav, tail, innerShare) {
+    for (var i = 0; i < count; i++) {
+      var u = rand(-1, 1);
+      var theta = rand(0, 6.2832);
+      var ring = Math.sqrt(Math.max(0, 1 - u * u));
+      var speedShare = (innerShare && Math.random() < innerShare)
+        ? rand(0.45, 0.85) : rand(0.9, 1.0);
+      // v0 chosen so drag-limited travel lands near `radius`
+      var v0 = radius * dragK / (1 - Math.exp(-dragK * 1.7)) * speedShare;
+      var zBright = 0.72 + 0.28 * (u * 0.5 + 0.5);
+      addParticle(
+        cx, cy,
+        Math.cos(theta) * ring * v0,
+        Math.sin(theta) * ring * v0 * 0.96,
+        rand(lifeMin, lifeMax),
+        bright * zBright * rand(0.82, 1.05),
+        dragK, grav, tail
+      );
+    }
+  }
+
+  function explode(r) {
+    var willow = r.style === "willow";
+    var R = r.scale * Math.min(W * (W < H ? 0.52 : 0.44), H * 0.50);
+    var density = W < 620 ? 0.68 : 1;
+    glows.push({ x: r.x, y: r.y, R: R, age: 0, life: 3.4, strength: willow ? 0.75 : 1 });
+    sparkles.push({ x: r.x, y: r.y, size: R * 0.34, age: 0, life: 0.5, flash: true });
+    playBoom(r.scale > 1.05);
+
+    // main golden chrysanthemum — thousands of short dashes, no other colours
+    var mainCount = Math.round((willow ? 2400 : 2950) * density * Math.min(1.25, r.scale));
+    sphereBurst(r.x, r.y, R, mainCount,
+      willow ? 4.6 : 3.6, willow ? 7.0 : 5.8,
+      0.94, willow ? 0.92 : 0.78, H * (willow ? 0.052 : 0.034),
+      willow ? 0.024 : 0.021, 0.22);
+
+    // bright pistil core
+    sphereBurst(r.x, r.y, R * 0.34, Math.round(300 * density),
+      2.0, 3.4, 1.12, 0.9, H * 0.026, 0.02, 0.3);
+
+    // satellite shells: small starbursts spread evenly through the dome,
+    // breaking a beat after the main shell, outer ones later
+    var satCount = Math.round((willow ? 16 : 34) * (W < 620 ? 0.8 : 1) * Math.min(1.2, r.scale));
+    for (var i = 0; i < satCount; i++) {
+      var frac = (i + 0.5) / satCount;
+      var rr = R * (0.14 + 0.62 * Math.sqrt(frac)) * rand(0.92, 1.05);
+      var ang = i * GOLDEN + rand(-0.14, 0.14);
+      var sx = r.x + Math.cos(ang) * rr;
+      var sy = r.y + Math.sin(ang) * rr * 0.94;
+      satellites.push({
+        x: sx, y: sy,
+        vx: Math.cos(ang) * R * 0.045, vy: Math.sin(ang) * R * 0.04,
+        delay: 0.18 + (rr / R) * 0.42 + rand(0, 0.2),
+        R: R * rand(0.075, 0.11),
+        density: density
+      });
+    }
+
+    // slow drifting embers that outlive the dome
+    for (var e = 0; e < 220 * density; e++) {
+      var ea = rand(0, 6.2832), es = rand(0.08, 0.5) * R * 0.55;
+      addParticle(r.x, r.y, Math.cos(ea) * es, Math.sin(ea) * es,
+        rand(4.5, 7.5), rand(0.7, 1.0), 0.85, H * 0.04, 0.016);
+    }
+    if (particles.length > 9500) particles.splice(0, particles.length - 9500);
+  }
+
+  function breakSatellite(s) {
+    sparkles.push({ x: s.x, y: s.y, size: s.R * 0.6, age: 0, life: rand(0.4, 0.7), flash: false });
+    sphereBurst(s.x, s.y, s.R, Math.round(68 * s.density) + 18,
+      1.5, 2.7, 1.12, 1.05, H * 0.03, 0.022, 0.18);
+  }
+
+  /* ---------- sound (synthesised, off by default) ---------- */
+  function ensureAudio() {
+    if (!audioCtx) {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return false;
+      audioCtx = new AC();
+    }
+    if (audioCtx.state === "suspended") audioCtx.resume();
+    return true;
+  }
+  function noiseBuffer(dur) {
+    var buf = audioCtx.createBuffer(1, audioCtx.sampleRate * dur, audioCtx.sampleRate);
+    var d = buf.getChannelData(0);
+    for (var i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    return buf;
+  }
+  function playLaunch() {
+    if (!soundOn || !audioCtx) return;
+    var t = audioCtx.currentTime;
+    var src = audioCtx.createBufferSource(); src.buffer = noiseBuffer(0.8);
+    var f = audioCtx.createBiquadFilter(); f.type = "bandpass"; f.Q.value = 2.4;
+    f.frequency.setValueAtTime(420, t);
+    f.frequency.exponentialRampToValueAtTime(2600, t + 0.65);
+    var g = audioCtx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.028, t + 0.14);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.8);
+    src.connect(f); f.connect(g); g.connect(audioCtx.destination);
+    src.start(t);
+  }
+  function playBoom(big) {
+    if (!soundOn || !audioCtx) return;
+    var t = audioCtx.currentTime;
+    var src = audioCtx.createBufferSource(); src.buffer = noiseBuffer(1.6);
+    var f = audioCtx.createBiquadFilter(); f.type = "lowpass";
+    f.frequency.setValueAtTime(big ? 850 : 620, t);
+    f.frequency.exponentialRampToValueAtTime(60, t + 1.25);
+    var g = audioCtx.createGain();
+    g.gain.setValueAtTime(big ? 0.5 : 0.34, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 1.55);
+    src.connect(f); f.connect(g); g.connect(audioCtx.destination);
+    src.start(t);
+    var osc = audioCtx.createOscillator(); osc.type = "sine";
+    osc.frequency.setValueAtTime(big ? 92 : 76, t);
+    osc.frequency.exponentialRampToValueAtTime(36, t + 1.0);
+    var og = audioCtx.createGain();
+    og.gain.setValueAtTime(big ? 0.32 : 0.2, t);
+    og.gain.exponentialRampToValueAtTime(0.0001, t + 1.1);
+    osc.connect(og); og.connect(audioCtx.destination);
+    osc.start(t); osc.stop(t + 1.15);
+    // satellite crackle, a beat later
+    for (var i = 0; i < 14; i++) {
+      var ct = t + rand(0.35, 1.7);
+      var cs = audioCtx.createBufferSource(); cs.buffer = noiseBuffer(0.05);
+      var cf = audioCtx.createBiquadFilter(); cf.type = "highpass"; cf.frequency.value = 3200;
+      var cg = audioCtx.createGain();
+      cg.gain.setValueAtTime(rand(0.012, 0.045), ct);
+      cg.gain.exponentialRampToValueAtTime(0.0001, ct + 0.05);
+      cs.connect(cf); cf.connect(cg); cg.connect(audioCtx.destination);
+      cs.start(ct);
+    }
+  }
+
+  /* ---------- main loop ---------- */
+  var FUSE_GLYPHS = "|!:..+'";
+  var lastT = performance.now();
+
+  function frame(now) {
+    requestAnimationFrame(frame);
+    var dt = Math.min(0.05, (now - lastT) / 1000);
+    lastT = now;
+    var time = now / 1000;
+
+    // trail fade on the transparent layer: streaks, then gone
+    ctx.globalCompositeOperation = "destination-out";
+    ctx.fillStyle = "rgba(0,0,0," + (1 - Math.exp(-dt * 11)).toFixed(3) + ")";
+    ctx.fillRect(0, 0, W, H);
+    ctx.globalCompositeOperation = "lighter";
+    ctx.lineCap = "round";
+
+    // scheduling: one majestic shell at a time, like the reference
+    if (now < finaleUntil) {
+      if (now - lastFinale > rand(420, 700)) {
+        launch(rand(W * 0.2, W * 0.8), rand(H * 0.24, H * 0.42), rand(0.72, 0.98));
+        lastFinale = now;
+      }
+    } else if (auto && now > nextAuto) {
+      launch(rand(W * 0.34, W * 0.66), rand(H * 0.31, H * 0.39), rand(0.9, 1.06));
+      if (Math.random() < 0.22) {
+        setTimeout(function () {
+          launch(rand(W * 0.18, W * 0.82), rand(H * 0.3, H * 0.44), rand(0.55, 0.72));
+        }, rand(1000, 1600));
+      }
+      nextAuto = now + rand(4600, 6400);
+    }
+
+    // halo + water glow under each burst
+    for (var gi = glows.length - 1; gi >= 0; gi--) {
+      var gl = glows[gi];
+      gl.age += dt;
+      if (gl.age > gl.life) { glows.splice(gi, 1); continue; }
+      var gAlpha = gl.strength * Math.exp(-gl.age * 1.15) * Math.min(1, gl.age * 5);
+      var haloR = gl.R * (1.02 + gl.age * 0.16);
+      ctx.globalAlpha = 0.13 * gAlpha;
+      ctx.drawImage(glowSprite, gl.x - haloR, gl.y - haloR, haloR * 2, haloR * 2);
+      // reflected glow, squashed onto the water
+      ctx.save();
+      ctx.translate(gl.x, horizon + (H - horizon) * 0.34);
+      ctx.scale(1, 0.30);
+      ctx.globalAlpha = 0.18 * gAlpha;
+      ctx.drawImage(glowSprite, -haloR * 0.92, -haloR * 0.92, haloR * 1.84, haloR * 1.84);
+      ctx.restore();
+      ctx.globalAlpha = 1;
+    }
+
+    // rockets: eased ascent with a character fuse trail
+    for (var ri = rockets.length - 1; ri >= 0; ri--) {
+      var r = rockets[ri];
+      r.t += dt;
+      var u = clamp(r.t / r.dur, 0, 1);
+      var ease = 1 - Math.pow(1 - u, 2.4);
+      r.x = lerp(r.sx, r.tx, ease) + Math.sin(u * 9) * 1.6 * (1 - u);
+      r.y = lerp(r.sy, r.ty, ease);
+      r.emit -= dt;
+      if (r.emit <= 0) {
+        r.emit = 0.03;
+        fuseMarks.push({
+          x: r.x + rand(-1.6, 1.6), y: r.y + rand(2, 7),
+          age: 0, life: rand(0.26, 0.45),
+          glyph: FUSE_GLYPHS[Math.floor(Math.random() * FUSE_GLYPHS.length)]
+        });
+      }
+      ctx.globalAlpha = 0.6;
+      ctx.drawImage(glowSprite, r.x - 8.5, r.y - 8.5, 17, 17);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = "rgba(255,250,235,0.98)";
+      ctx.beginPath(); ctx.arc(r.x, r.y, 1.5, 0, 6.2832); ctx.fill();
+      if (u >= 1) {
+        rockets.splice(ri, 1);
+        explode(r);
+      }
+    }
+    // fuse glyphs cooling as they fall behind
+    ctx.font = "9.5px ui-monospace, Menlo, monospace";
+    ctx.textAlign = "center";
+    for (var fi = fuseMarks.length - 1; fi >= 0; fi--) {
+      var fm = fuseMarks[fi];
+      fm.age += dt;
+      if (fm.age > fm.life) { fuseMarks.splice(fi, 1); continue; }
+      var fl2 = 1 - fm.age / fm.life;
+      ctx.fillStyle = "rgba(255," + Math.round(190 + 55 * fl2) + "," + Math.round(110 + 90 * fl2) + "," + (0.55 * fl2).toFixed(3) + ")";
+      ctx.fillText(fm.glyph, fm.x, fm.y + fm.age * 26);
+    }
+
+    // satellite shells breaking inside the dome
+    for (var si = satellites.length - 1; si >= 0; si--) {
+      var s = satellites[si];
+      s.delay -= dt;
+      s.x += s.vx * dt;
+      s.y += s.vy * dt + H * 0.012 * dt;
+      if (s.delay <= 0) {
+        satellites.splice(si, 1);
+        breakSatellite(s);
+      }
+    }
+
+    // particles, bucketed by heat so thousands of dashes cost ~16 strokes
+    for (var b = 0; b < BUCKETS; b++) { buckets[b].length = 0; reflBuckets[b].length = 0; }
+    for (var pi = particles.length - 1; pi >= 0; pi--) {
+      var p = particles[pi];
+      p.life -= dt;
+      if (p.life <= 0 || p.y > horizon + 3) {
+        particles[pi] = particles[particles.length - 1];
+        particles.pop();
+        continue;
+      }
+      var age = p.maxLife - p.life;
+      var dragF = Math.exp(-p.dragK * dt);
+      p.vx *= dragF;
+      p.vy = p.vy * dragF + p.grav * dt * Math.min(1, age / 1.05);
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+
+      var lr = p.life / p.maxLife;
+      var bright = Math.pow(lr, 0.42) * p.bright;
+      if (age < 0.07) bright *= 0.55 + (age / 0.07) * 0.45;
+      if (lr < 0.5) bright *= 0.42 + 0.58 * Math.abs(Math.sin(time * p.twSpeed + p.phase));
+      if (p.y > deckY - 30) bright *= clamp((horizon - p.y) / 42, 0, 1);
+      if (bright < 0.035) continue;
+      var idx = Math.min(BUCKETS - 1, Math.floor(clamp(bright, 0, 1) * BUCKETS));
+      buckets[idx].push(p);
+      if (p.parity === 0 && p.y < horizon - 8 && bright > 0.22) reflBuckets[idx].push(p);
+
+      // occasional 4-point crackle sparkle off a cooling ember
+      if (lr < 0.55 && lr > 0.16 && sparkles.length < 45 && Math.random() < dt * 0.22) {
+        sparkles.push({ x: p.x, y: p.y, size: rand(5, 10), age: 0, life: rand(0.35, 0.8), flash: false });
+      }
+    }
+    ctx.lineWidth = W < 620 ? 1.15 : 1.35;
+    for (b = 0; b < BUCKETS; b++) {
+      var arr = buckets[b];
+      if (!arr.length) continue;
+      ctx.strokeStyle = bucketStyles[b];
+      ctx.beginPath();
+      for (var j = 0; j < arr.length; j++) {
+        var q = arr[j];
+        ctx.moveTo(q.x - q.vx * q.tail, q.y - q.vy * q.tail);
+        ctx.lineTo(q.x, q.y);
+      }
+      ctx.stroke();
+    }
+    // reflections: short horizontal dashes, squashed and shimmering
+    ctx.lineWidth = 1.1;
+    for (b = 0; b < BUCKETS; b++) {
+      var rarr = reflBuckets[b];
+      if (!rarr.length) continue;
+      ctx.strokeStyle = reflStyles[b];
+      ctx.beginPath();
+      for (var k = 0; k < rarr.length; k++) {
+        var rp = rarr[k];
+        var ry = horizon + (horizon - rp.y) * 0.36;
+        if (ry > H - 2) continue;
+        var rx = rp.x + Math.sin(time * 2.6 + rp.y * 0.045 + rp.phase) * 3.2;
+        var rlen = 1.5 + (ry - horizon) * 0.01;
+        ctx.moveTo(rx - rlen, ry);
+        ctx.lineTo(rx + rlen, ry);
+      }
+      ctx.stroke();
+    }
+
+    // living water shimmer, brightest under the freshest burst
+    var focusX = glows.length ? glows[glows.length - 1].x : W * 0.5;
+    var focusA = glows.length ? Math.exp(-glows[glows.length - 1].age * 0.8) : 0.25;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    var shimmerCount = Math.floor(W / 3.2);
+    for (var wi = 0; wi < shimmerCount; wi++) {
+      var wx = focusX + (Math.random() + Math.random() - 1) * W * 0.52;
+      if (wx < 0 || wx > W) continue;
+      var wy = horizon + Math.pow(Math.random(), 1.5) * (H - horizon) * 0.97;
+      var wlen = rand(1.6, 4) + (wy - horizon) * 0.02;
+      ctx.moveTo(wx, wy); ctx.lineTo(wx + wlen, wy);
+    }
+    ctx.strokeStyle = "rgba(255,214,145," + (0.04 + 0.09 * focusA).toFixed(3) + ")";
+    ctx.stroke();
+
+    // sparkles + break flash
+    for (var spi = sparkles.length - 1; spi >= 0; spi--) {
+      var sp = sparkles[spi];
+      sp.age += dt;
+      if (sp.age > sp.life) { sparkles.splice(spi, 1); continue; }
+      var sl = sp.age / sp.life;
+      var sAlpha = sp.flash ? (1 - sl) * 0.95 : Math.sin(Math.PI * sl) * 0.52;
+      var sSize = sp.size * (sp.flash ? (0.55 + sl * 0.9) : (0.7 + 0.5 * Math.sin(Math.PI * sl)));
+      ctx.globalAlpha = clamp(sAlpha, 0, 1);
+      ctx.drawImage(sp.flash ? glowSprite : sparkleSprite,
+        sp.x - sSize / 2, sp.y - sSize / 2, sSize, sSize);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  /* ---------- sizing ---------- */
+  function resize() {
+    DPR = Math.min(1.8, window.devicePixelRatio || 1);
+    W = window.innerWidth; H = window.innerHeight;
+    [bg, fg].forEach(function (cv) {
+      cv.width = Math.floor(W * DPR);
+      cv.height = Math.floor(H * DPR);
+    });
+    bctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    drawBackground();
+  }
+  var resizeTimer = null;
+  window.addEventListener("resize", function () {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(resize, 120);
+  });
+  resize();
+
+  /* ---------- controls ---------- */
+  var autoBtn = document.getElementById("autoBtn");
+  var soundBtn = document.getElementById("soundBtn");
+  autoBtn.setAttribute("aria-pressed", auto ? "true" : "false");
+  autoBtn.addEventListener("click", function () {
+    auto = !auto;
+    autoBtn.setAttribute("aria-pressed", auto ? "true" : "false");
+    if (auto) nextAuto = performance.now() + 200;
+  });
+  document.getElementById("finaleBtn").addEventListener("click", function () {
+    finaleUntil = performance.now() + 4200;
+    lastFinale = 0;
+    hideHint();
+  });
+  soundBtn.addEventListener("click", function () {
+    soundOn = !soundOn;
+    if (soundOn) ensureAudio();
+    soundBtn.setAttribute("aria-pressed", soundOn ? "true" : "false");
+    if (soundOn) launch(W * 0.5, H * 0.34, 1.05, "satellite");
+  });
+
+  function hideHint() {
+    if (hintHidden) return;
+    hintHidden = true;
+    hint.classList.add("gone");
+  }
+  fg.addEventListener("pointerdown", function (e) {
+    launch(e.clientX, e.clientY, 1.0, "satellite");
+    hideHint();
+  });
+  window.addEventListener("keydown", function (e) {
+    if (e.code === "Space") { e.preventDefault(); launch(); hideHint(); }
+  });
+  setTimeout(hideHint, 8000);
+
+  // opening, like the reference: one huge golden shell dead centre
+  if (auto) {
+    setTimeout(function () { launch(W * 0.5, H * 0.35, 1.04, "satellite"); }, 450);
+    nextAuto = performance.now() + 6800;
+  }
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
