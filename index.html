@@ -496,22 +496,30 @@
   function playLaunch() {
     if (!soundOn || !audioCtx) return;
     var t = audioCtx.currentTime;
-    // mortar thump
-    noiseHit(t, 0.22, "lowpass", 320, 90, 0.7, 0.16, 0.2, 0.25);
-    // rising whistle with a breath of noise
+    // mortar thump: hollow low pop as the shell leaves the tube
+    noiseHit(t, 0.2, "lowpass", 380, 70, 0.7, 0.34, 0.18, 0.3);
     var osc = audioCtx.createOscillator(); osc.type = "sine";
-    var f0 = rand(700, 900);
-    osc.frequency.setValueAtTime(f0, t + 0.05);
-    osc.frequency.exponentialRampToValueAtTime(f0 * rand(2.6, 3.4), t + 0.95);
+    osc.frequency.setValueAtTime(95, t);
+    osc.frequency.exponentialRampToValueAtTime(42, t + 0.16);
     var og = audioCtx.createGain();
-    og.gain.setValueAtTime(0.0001, t + 0.05);
-    og.gain.exponentialRampToValueAtTime(0.016, t + 0.3);
-    og.gain.exponentialRampToValueAtTime(0.0001, t + 1.0);
+    og.gain.setValueAtTime(0.0001, t);
+    og.gain.exponentialRampToValueAtTime(0.3, t + 0.008);
+    og.gain.exponentialRampToValueAtTime(0.0001, t + 0.18);
     osc.connect(og); og.connect(master);
-    var sg = audioCtx.createGain(); sg.gain.value = 0.4;
-    og.connect(sg); sg.connect(reverbSend);
-    osc.start(t + 0.05); osc.stop(t + 1.05);
-    noiseHit(t + 0.04, 0.9, "bandpass", 500, 2400, 1.6, 0.02, 0.9, 0.3);
+    osc.start(t); osc.stop(t + 0.2);
+    // the rise itself is nearly silent: just the time fuse sputtering,
+    // a faint irregular hiss of tiny pops that thins out as it climbs
+    var rise = rand(1.0, 1.3);
+    var pops = 26;
+    for (var i = 0; i < pops; i++) {
+      var u = Math.random();
+      var pt = t + 0.06 + u * rise;
+      var cf = rand(3000, 6500);
+      noiseHit(pt, 0.03, "bandpass", cf, cf * 0.7, rand(2, 4),
+        rand(0.006, 0.03) * (1 - u * 0.5), rand(0.012, 0.03), 0.25);
+    }
+    // soft air whoosh under the sputter, barely there
+    noiseHit(t + 0.03, rise, "lowpass", 900, 500, 0.5, 0.012, rise, 0.2);
   }
   function playBoom(big) {
     if (!soundOn || !audioCtx) return;
